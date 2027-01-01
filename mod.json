@@ -1,0 +1,10 @@
+{
+  "geode": "6.2.1",
+  "gd": { "win": "2.2091", "android": "2.2091" },
+  "id": "voidbreaker.level-remixer",
+  "name": "Level Remixer",
+  "version": "v1.0.0",
+  "developer": "You",
+  "description": "Mix gameplay from several level IDs into a new editor level.",
+  "dependencies": { "geode.node-ids": ">=v1.25.0" }
+}
