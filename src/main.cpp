@@ -148,7 +148,7 @@ class RemixPopup : public Popup, public LevelDownloadDelegate {
 
         auto level = GameLevelManager::get()->createNewLevel();
         level->m_levelName = "Remix";
-        level->m_levelString = cocos2d::ZipUtils::compressString(out, false, 0);
+        level->m_levelString = cocos2d::ZipUtils::compressString(out, false, -1, 0);
         CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, EditLevelLayer::scene(level)));
     }
 
