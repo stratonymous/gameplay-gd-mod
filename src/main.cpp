@@ -2,74 +2,189 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <algorithm>
-#include <map>
+#include <cmath>
+#include <cstdlib>
 #include <random>
-#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
 
 using namespace geode::prelude;
 
-struct Obj { float x; std::string data; };
-struct Chunk { int mode, speed, size, gravity; float width; std::vector<Obj> objs; };
+// ---- generator (pure C++) ----
+struct Section { int mode, speed, mini; float length, spacing; };
+struct Style {
+    std::vector<Section> sections;
+    int yellow = 1, pink = 0, red = 0;
+};
 
-static const std::set<int> MODES = {12,13,47,111,660,745,1331,1933};
-static const std::set<int> SPEEDS = {200,201,202,203,1334};
-static const std::set<int> TRIGGERS = {29,30,105,744,899,900,901,915,1006,1007,1049,1268,1346,1347,1520,1585,1595,1611,1612,1613,1616,1811,1812,1815,1817,1912,1913,1914,1915,1916,1917,2062,2067};
+static bool isMode(int id) {
+    return id == 12 || id == 13 || id == 47 || id == 111 || id == 660 || id == 745 || id == 1331 || id == 1933;
+}
+static bool isSpeed(int id) { return (id >= 200 && id <= 203) || id == 1334; }
+static float unitsPerSecond(int id) {
+    if (id == 200) return 251.f;
+    if (id == 202) return 387.f;
+    if (id == 203) return 468.f;
+    if (id == 1334) return 576.f;
+    return 312.f;
+}
+static std::vector<std::string> cut(std::string const& s, char sep) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    for (std::string part; std::getline(ss, part, sep);) out.push_back(part);
+    return out;
+}
 
-static std::vector<Chunk> slice(GJGameLevel* level) {
-    std::string raw = level->m_levelString;
-    std::string text = cocos2d::ZipUtils::decompressString(raw, false, 0);
-    std::vector<std::pair<int, Obj>> all;
-    auto parts = string::split(text, ";");
-    // parts[0] is the level header
+// Measures a level. Only numbers are kept, never its objects.
+static void study(std::string const& text, Style& style) {
+    auto parts = cut(text, ';');
+    if (parts.empty()) return;
+    Section cur{12, 201, 0, 0, 0};
+    auto head = cut(parts[0], ',');
+    for (size_t k = 0; k + 1 < head.size(); k += 2) {
+        int const speeds[] = {201, 200, 202, 203, 1334};
+        if (head[k] == "kA4") cur.speed = speeds[std::clamp(std::atoi(head[k + 1].c_str()), 0, 4)];
+    }
+    std::vector<std::pair<float, int>> objs;
     for (size_t i = 1; i < parts.size(); i++) {
-        auto kv = string::split(parts[i], ",");
-        int id = 0; float x = 0;
+        auto kv = cut(parts[i], ',');
+        int id = 0;
+        float x = 0;
         for (size_t k = 0; k + 1 < kv.size(); k += 2) {
-            if (kv[k] == "1") id = numFromString<int>(kv[k + 1]).unwrapOr(0);
-            if (kv[k] == "2") x = numFromString<float>(kv[k + 1]).unwrapOr(0.f);
+            if (kv[k] == "1") id = std::atoi(kv[k + 1].c_str());
+            if (kv[k] == "2") x = static_cast<float>(std::atof(kv[k + 1].c_str()));
         }
-        if (id && !TRIGGERS.contains(id)) all.push_back({id, {x, parts[i]}});
+        if (id) objs.push_back({x, id});
     }
-    std::stable_sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.second.x < b.second.x; });
-
-    std::vector<Chunk> out;
-    Chunk cur{12, 201, 99, 10, 0, {}};
-    float start = 0;
-    auto cut = [&](float at) {
-        cur.width = at - start;
-        if (cur.width >= 300 && !cur.objs.empty()) out.push_back(cur);
-        cur.objs.clear();
+    std::sort(objs.begin(), objs.end());
+    float start = 0, last = -1000;
+    int events = 0;
+    auto finish = [&](float at) {
+        float length = at - start;
+        if (length < 300) return;
+        cur.length = length;
+        cur.spacing = events ? length / events : 300.f;
+        style.sections.push_back(cur);
         start = at;
+        events = 0;
     };
-    for (auto& [id, obj] : all) {
-        bool isState = MODES.contains(id) || SPEEDS.contains(id) || id == 99 || id == 101 || id == 10 || id == 11;
-        if (MODES.contains(id) || SPEEDS.contains(id) || obj.x - start > 900) cut(obj.x);
-        if (MODES.contains(id)) cur.mode = id;
-        if (SPEEDS.contains(id)) cur.speed = id;
-        if (id == 99 || id == 101) cur.size = id;
-        if (id == 10 || id == 11) cur.gravity = id;
-        // portals at the start of a chunk are re-added when stitching
-        if (!(isState && obj.x - start < 30)) cur.objs.push_back({obj.x - start, obj.data});
+    for (auto [x, id] : objs) {
+        if (isMode(id) || isSpeed(id)) {
+            finish(x);
+            if (isMode(id)) cur.mode = id;
+            else cur.speed = id;
+        }
+        if (id == 99) cur.mini = 0;
+        if (id == 101) cur.mini = 1;
+        bool orb = id == 36 || id == 141 || id == 1333 || id == 84 || id == 1022 || id == 1330;
+        bool pad = id == 35 || id == 140 || id == 1332 || id == 67;
+        if ((orb || pad || id == 8 || id == 10 || id == 11) && x - last > 60) {
+            events++;
+            last = x;
+        }
+        if (id == 36 || id == 35) style.yellow++;
+        if (id == 141 || id == 140) style.pink++;
+        if (id == 1333 || id == 1332) style.red++;
     }
-    if (!all.empty()) cut(all.back().second.x);
-    return out;
+    if (!objs.empty()) finish(objs.back().first);
 }
 
-static std::string moveTo(std::string const& data, float x) {
-    auto kv = string::split(data, ",");
-    std::string out;
-    for (size_t k = 0; k + 1 < kv.size(); k += 2) {
-        if (kv[k] == "57") continue; // drop group IDs
-        if (!out.empty()) out += ",";
-        out += kv[k] + "," + (kv[k] == "2" ? fmt::format("{}", x) : kv[k + 1]);
+static void add(std::string& out, int id, float x, float y, int rot = 0) {
+    out += "1," + std::to_string(id) + ",2," + std::to_string(std::lround(x)) + ",3," + std::to_string(std::lround(y));
+    if (rot) out += ",6," + std::to_string(rot);
+    out += ";";
+}
+
+static std::string generate(std::vector<Style> const& styles, unsigned seed) {
+    std::mt19937 rng(seed);
+    auto roll = [&](int n) { return static_cast<int>(rng() % n); };
+    std::string out = "kA2,0,kA4,0,kA6,0,kA7,0;";
+    float x = 450, seconds = 0;
+    int lastMode = 0;
+    for (size_t i = 0; seconds < 60 && i < 40; i++) {
+        auto const& style = styles[i % styles.size()];
+        Section s = style.sections[roll(static_cast<int>(style.sections.size()))];
+        for (int tries = 0; tries < 10 && s.mode == lastMode; tries++)
+            s = style.sections[roll(static_cast<int>(style.sections.size()))];
+        lastMode = s.mode;
+
+        float v = unitsPerSecond(s.speed);
+        float time = std::clamp(s.length / v, 4.f, 9.f);
+        float end = x + time * v;
+        float jump = v * 0.43f;
+        float gapScale = std::clamp(s.spacing / 250.f, 0.85f, 1.3f);
+
+        int portals[] = {10, s.mode, s.speed, s.mini ? 101 : 99};
+        for (int n = 0; n < 4; n++)
+            for (int y = 45; y <= 285; y += 80) add(out, portals[n], x + n * 30, y);
+        float from = x + 300, to = end - 150;
+
+        if (s.mode == 12 || s.mode == 745) {
+            std::discrete_distribution<int> orbs{double(style.yellow), double(style.pink), double(style.red)};
+            float rest = std::clamp(s.spacing - jump, 90.f, 210.f);
+            for (float at = from; at + jump * 2 < to; ) {
+                bool useOrb = s.mode == 12 && roll(100) < 45;
+                if (useOrb) {
+                    int const ids[] = {36, 141, 1333};
+                    int pick = orbs(rng);
+                    int spikes = pick == 2 ? 5 : 4;
+                    add(out, ids[pick], at + jump * 0.7f, 70);
+                    for (int j = 0; j < spikes; j++) add(out, 8, at + jump * 0.7f - 30 + j * 30, 15);
+                    at += jump * 2 + rest;
+                } else {
+                    int spikes = 1 + roll(3);
+                    for (int j = 0; j < spikes; j++) add(out, 8, at + jump / 2 + (j - (spikes - 1) / 2.f) * 30, 15);
+                    at += jump + rest;
+                }
+            }
+        } else if (s.mode == 47 || s.mode == 1331) {
+            for (float bx = x + 150; bx < end; bx += 30) add(out, 1, bx, 195);
+            float step = std::clamp(s.spacing, v * 0.45f, v * 0.9f);
+            bool top = false;
+            for (float at = from; at < to; at += step, top = !top)
+                for (int j = 0; j < 2; j++) add(out, 8, at + j * 30, top ? 165 : 15, top ? 180 : 0);
+        } else if (s.mode == 111) {
+            float step = std::clamp(s.spacing, v * 0.6f, v * 1.1f);
+            int low = 90;
+            for (float at = from; at < to; at += step) {
+                low = std::clamp(low + (roll(3) - 1) * 30, 30, 150);
+                int gap = static_cast<int>(135 * gapScale) / 30 * 30;
+                for (int y = 15; y < low; y += 30) add(out, 1, at, y);
+                for (int y = low + gap + 15; y < 315; y += 30) add(out, 1, at, y);
+            }
+        } else {
+            bool wave = s.mode == 660;
+            float mid = 150, dir = roll(2) ? 1.f : -1.f, left = 0;
+            float slope = wave ? (s.mini ? 2.f : 1.f) : 0.45f;
+            float gap = (wave ? 110.f : 120.f) * gapScale;
+            for (float bx = x + 150; bx < end; bx += 30) {
+                if (bx > from) {
+                    if (left <= 0) {
+                        dir = -dir;
+                        left = 60.f + 30.f * roll(3);
+                    }
+                    mid = std::clamp(mid + dir * 30 * std::min(slope, 1.f), 90.f, 210.f);
+                    left -= 30;
+                }
+                float wide = bx < from ? gap + 90 : gap;
+                int lo = static_cast<int>((mid - wide / 2) / 30) * 30;
+                int hi = static_cast<int>(std::ceil((mid + wide / 2) / 30)) * 30;
+                for (int y = 15; y < lo; y += 30) add(out, 1, bx, y);
+                for (int y = hi + 15; y < 315; y += 30) add(out, 1, bx, y);
+            }
+        }
+        x = end;
+        seconds += time;
     }
     return out;
 }
+// ---- end generator ----
 
 class RemixPopup : public Popup, public LevelDownloadDelegate {
     TextInput* m_input = nullptr;
     std::vector<int> m_queue;
-    std::vector<std::vector<Chunk>> m_pools;
+    std::vector<Style> m_styles;
     size_t m_next = 0;
 
     bool init() override {
@@ -92,7 +207,7 @@ class RemixPopup : public Popup, public LevelDownloadDelegate {
             if (id > 0) m_queue.push_back(id);
         }
         if (m_queue.empty()) return;
-        m_pools.clear();
+        m_styles.clear();
         m_next = 0;
         GameLevelManager::get()->m_levelDownloadDelegate = this;
         Notification::create("Downloading levels...")->show();
@@ -104,8 +219,11 @@ class RemixPopup : public Popup, public LevelDownloadDelegate {
     }
 
     void levelDownloadFinished(GJGameLevel* level) override {
-        auto chunks = slice(level);
-        if (!chunks.empty()) m_pools.push_back(std::move(chunks));
+        std::string raw = level->m_levelString;
+        std::string text = cocos2d::ZipUtils::decompressString(raw, false, 0);
+        Style style;
+        study(text, style);
+        if (!style.sections.empty()) m_styles.push_back(std::move(style));
         advance();
     }
 
@@ -122,29 +240,11 @@ class RemixPopup : public Popup, public LevelDownloadDelegate {
     }
 
     void build() {
-        if (m_pools.empty()) {
+        if (m_styles.empty()) {
             Notification::create("No usable gameplay found")->show();
             return;
         }
-        std::mt19937 rng(std::random_device{}());
-        for (auto& pool : m_pools) std::shuffle(pool.begin(), pool.end(), rng);
-
-        std::string out = "kA2,0,kA4,0,kA6,0,kA7,0;";
-        float x = 300;
-        // about one minute at normal speed
-        for (size_t i = 0; x < 19000 && i < 200; i++) {
-            auto& pool = m_pools[i % m_pools.size()];
-            auto& c = pool[(i / m_pools.size()) % pool.size()];
-            int n = 0;
-            for (int portal : {c.mode, c.speed, c.size, c.gravity}) {
-                // stacked so that the player cannot fly past them
-                for (int y = 45; y <= 285; y += 80)
-                    out += fmt::format("1,{},2,{},3,{};", portal, x + n * 30, y);
-                n++;
-            }
-            for (auto& o : c.objs) out += moveTo(o.data, x + 150 + o.x) + ";";
-            x += c.width + 240;
-        }
+        std::string out = generate(m_styles, std::random_device{}());
 
         auto level = GameLevelManager::get()->createNewLevel();
         level->m_levelName = "Remix";
